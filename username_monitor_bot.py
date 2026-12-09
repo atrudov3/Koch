@@ -1,5 +1,6 @@
 """
-Telegram Username Monitor Bot (бесплатный аналог для отслеживания свободных ников).
+Telegram Username Monitor & Generator Bot
+(бесплатный бот для отслеживания и генерации свободных никнеймов).
 
 Зависимости:
     pip install aiogram>=3.10 aiohttp beautifulsoup4
@@ -12,17 +13,17 @@ Telegram Username Monitor Bot (бесплатный аналог для отсл
     Бот автоматически поднимает HTTP-сервер на порту $PORT (если переменная задана),
     чтобы проходить health-check Render (/ и /healthz -> 200 OK).
 
-Как работает проверка:
-1. Валидация формата Telegram username (5–32 символа, латиница, цифры, _, не заканчивается на _).
-2. Проверка https://t.me/<username> — определяет, занят ли ник пользователем, каналом, группой или ботом.
-3. Проверка https://fragment.com/username/<username> — определяет, выставлен ли ник на аукцион/продажу как NFT на Fragment.
-   Если ник не занят в t.me и не продаётся на Fragment, бот помечает его как «вероятно свободен»
-   (исключение — редкие системно зарезервированные Telegram слова).
+Возможности:
+- Проверка доступности ника (t.me + Fragment).
+- Фоновый мониторинг списка ников с уведомлением при освобождении.
+- Генерация свободных никнеймов: случайных (благозвучных или произвольных)
+  и тематических (/gen <тема>), с фильтрами по длине, цифрам и подчёркиванию.
 """
 
 import asyncio
 import logging
 import os
+import random
 import re
 import sqlite3
 from contextlib import closing
@@ -48,6 +49,10 @@ DEFAULT_INTERVAL_MINUTES = 5
 MIN_INTERVAL_MINUTES = 1
 REQUEST_TIMEOUT_SEC = 15
 DELAY_BETWEEN_CHECKS_SEC = 1.5
+
+GEN_TARGET_FREE_COUNT = 5
+GEN_MAX_ATTEMPTS = 18
+GEN_CHECK_DELAY_SEC = 0.35
 
 HEADERS = {
     "User-Agent": (
@@ -99,6 +104,16 @@ class CheckResult:
             UsernameStatus.ERROR: "⚠️ Ошибка проверки",
         }
         return mapping.get(self.status, "❓ Неизвестно")
+
+
+@dataclass
+class GenFilter:
+    min_len: int = 5
+    max_len: int = 10
+    allow_digits: bool = False
+    allow_underscore: bool = False
+    pronounceable: bool = True
+    last_topic: str = ""
 
 
 def normalize_username(raw: str) -> str:
@@ -235,6 +250,195 @@ async def check_username(session: aiohttp.ClientSession, raw_username: str) -> C
 
 
 # ---------------------------------------------------------------------------
+# Генератор никнеймов (случайные и тематические + фильтры)
+# ---------------------------------------------------------------------------
+CONSONANTS = "bcdfghjklmnprstvwxz"
+VOWELS = "aeiouy"
+LETTERS = "abcdefghijklmnopqrstuvwxyz"
+DIGITS = "0123456789"
+
+TRANSLIT_MAP = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "kh", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+}
+
+TOPIC_PRESETS: dict[str, list[str]] = {
+    "crypto": ["coin", "bit", "ton", "mint", "dex", "swap", "hodl", "chain", "vault", "node", "satoshi", "block"],
+    "крипта": ["coin", "bit", "ton", "mint", "dex", "swap", "hodl", "chain", "vault", "node", "kripta"],
+    "tech": ["tech", "cyber", "byte", "data", "cloud", "sync", "core", "logic", "grid", "net", "chip", "nano"],
+    "тех": ["tech", "cyber", "byte", "data", "cloud", "sync", "core", "logic", "grid", "nano"],
+    "code": ["dev", "code", "git", "py", "rust", "api", "stack", "debug", "build", "algo", "script", "hack"],
+    "код": ["dev", "code", "git", "py", "rust", "api", "stack", "debug", "build", "algo", "kod"],
+    "ai": ["ai", "neuro", "bot", "gpt", "llm", "mind", "synth", "agent", "prompt", "tensor", "deep"],
+    "нейро": ["ai", "neuro", "bot", "mind", "synth", "agent", "prompt", "deep", "neyro"],
+    "gaming": ["play", "gg", "frag", "loot", "quest", "raid", "boss", "pixel", "arcade", "respawn", "clan"],
+    "игры": ["play", "gg", "frag", "loot", "quest", "raid", "boss", "pixel", "arcade", "game"],
+    "art": ["art", "ink", "sketch", "brush", "muse", "craft", "design", "color", "frame", "pixel", "studio"],
+    "арт": ["art", "ink", "sketch", "brush", "muse", "craft", "design", "frame", "studio"],
+    "music": ["beat", "sound", "wave", "tune", "bass", "synth", "echo", "vinyl", "track", "tempo", "lofi"],
+    "музыка": ["beat", "sound", "wave", "tune", "bass", "synth", "echo", "vinyl", "track", "lofi"],
+    "space": ["astro", "nova", "orbit", "luna", "star", "void", "cosmos", "solar", "nebula", "pulsar", "mars"],
+    "космос": ["astro", "nova", "orbit", "luna", "star", "void", "cosmos", "solar", "nebula", "mars"],
+    "dark": ["nox", "void", "shadow", "grim", "dusk", "raven", "abyss", "obsidian", "onyx", "night", "ghost"],
+    "ночь": ["nox", "void", "shadow", "dusk", "raven", "onyx", "night", "luna", "ghost"],
+    "shop": ["shop", "store", "mart", "deal", "drop", "brand", "goods", "market", "craft", "box"],
+    "магазин": ["shop", "store", "mart", "deal", "drop", "brand", "market", "box"],
+}
+
+PREFIXES = [
+    "neo", "pro", "zen", "lux", "vex", "my", "the", "x", "go", "get",
+    "try", "hey", "top", "ok", "pure", "real", "true", "hyper", "mini", "meta",
+]
+SUFFIXES = [
+    "ly", "ify", "ix", "ex", "on", "io", "hq", "lab", "hub", "box",
+    "zone", "flow", "wave", "core", "base", "spot", "craft", "mind", "x", "z",
+]
+
+
+def transliterate_topic(raw: str) -> str:
+    out = []
+    for ch in raw.lower():
+        if ch in TRANSLIT_MAP:
+            out.append(TRANSLIT_MAP[ch])
+        elif ch in LETTERS or ch in DIGITS or ch == "_":
+            out.append(ch)
+    cleaned = re.sub(r"_+", "_", "".join(out)).strip("_")
+    return cleaned
+
+
+def _random_pronounceable(target_len: int) -> str:
+    chars = []
+    use_consonant = random.choice([True, False])
+    for _ in range(target_len):
+        chars.append(random.choice(CONSONANTS if use_consonant else VOWELS))
+        use_consonant = not use_consonant
+    return "".join(chars)
+
+
+def _random_plain(target_len: int) -> str:
+    return random.choice(LETTERS) + "".join(random.choice(LETTERS) for _ in range(target_len - 1))
+
+
+def _apply_optional_decorations(base: str, f: GenFilter) -> str:
+    name = base
+
+    if f.allow_underscore and len(name) >= 4 and "_" not in name and len(name) < f.max_len:
+        if random.random() < 0.45:
+            pos = random.randint(2, len(name) - 2)
+            candidate = name[:pos] + "_" + name[pos:]
+            if len(candidate) <= f.max_len:
+                name = candidate
+
+    if f.allow_digits and len(name) < f.max_len and random.random() < 0.55:
+        max_digits = min(3, f.max_len - len(name))
+        if max_digits >= 1:
+            d_count = random.randint(1, max_digits)
+            digits_str = "".join(random.choice(DIGITS) for _ in range(d_count))
+            if f.allow_underscore and len(name) + d_count + 1 <= f.max_len and random.random() < 0.35:
+                name = f"{name}_{digits_str}"
+            else:
+                name = f"{name}{digits_str}"
+
+    return name
+
+
+def generate_candidate(f: GenFilter, topic: str = "") -> Optional[str]:
+    topic_clean = topic.strip().lower()
+    if topic_clean:
+        words = [w for w in re.split(r"[\s,;]+", topic_clean) if w]
+        roots: list[str] = []
+        for w in words:
+            if w in TOPIC_PRESETS:
+                roots.extend(TOPIC_PRESETS[w])
+            tr = transliterate_topic(w)
+            if tr and tr[0] in LETTERS:
+                roots.append(tr)
+        if not roots:
+            roots = [transliterate_topic(topic_clean)]
+        roots = [r for r in roots if r and r[0] in LETTERS]
+        if not roots:
+            return None
+
+        root = random.choice(roots)
+        sep = "_" if (f.allow_underscore and random.random() < 0.4) else ""
+        mode = random.choice(["root_suffix", "prefix_root", "root_syl", "root_only"])
+
+        if mode == "root_suffix":
+            cand = f"{root}{sep}{random.choice(SUFFIXES)}"
+        elif mode == "prefix_root":
+            cand = f"{random.choice(PREFIXES)}{sep}{root}"
+        elif mode == "root_syl":
+            tail_len = random.randint(2, 4)
+            cand = f"{root}{sep}{_random_pronounceable(tail_len)}"
+        else:
+            cand = root
+
+        cand = _apply_optional_decorations(cand, f)
+        if len(cand) > f.max_len:
+            cand = cand[: f.max_len].rstrip("_")
+        if len(cand) < f.min_len:
+            pad_len = f.min_len - len(cand)
+            if f.allow_digits and random.random() < 0.4:
+                cand += "".join(random.choice(DIGITS) for _ in range(pad_len))
+            else:
+                cand += _random_pronounceable(pad_len)
+    else:
+        target_len = random.randint(f.min_len, f.max_len)
+        digit_tail = 0
+        if f.allow_digits and target_len >= 6 and random.random() < 0.45:
+            digit_tail = random.randint(1, min(3, target_len - 5))
+        letter_len = target_len - digit_tail
+        cand = _random_pronounceable(letter_len) if f.pronounceable else _random_plain(letter_len)
+        if f.allow_underscore and letter_len >= 6 and random.random() < 0.35:
+            pos = random.randint(2, letter_len - 3)
+            cand = cand[:pos] + "_" + cand[pos + 1 :]
+        if digit_tail:
+            cand += "".join(random.choice(DIGITS) for _ in range(digit_tail))
+
+    if validate_username(cand) is not None:
+        return None
+    if not (f.min_len <= len(cand) <= f.max_len):
+        return None
+    if not f.allow_digits and any(ch.isdigit() for ch in cand):
+        return None
+    if not f.allow_underscore and "_" in cand:
+        return None
+    return cand
+
+
+async def find_free_usernames(
+    session: aiohttp.ClientSession,
+    f: GenFilter,
+    topic: str = "",
+    target_count: int = GEN_TARGET_FREE_COUNT,
+    max_attempts: int = GEN_MAX_ATTEMPTS,
+) -> tuple[list[CheckResult], int]:
+    """Генерирует кандидатов и проверяет их, возвращая (список свободных, всего проверено)."""
+    found: list[CheckResult] = []
+    seen: set[str] = set()
+    checked = 0
+    candidate_tries = 0
+
+    while len(found) < target_count and checked < max_attempts and candidate_tries < max_attempts * 5:
+        candidate_tries += 1
+        cand = generate_candidate(f, topic)
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+
+        res = await check_username(session, cand)
+        checked += 1
+        if res.status == UsernameStatus.LIKELY_FREE:
+            found.append(res)
+        await asyncio.sleep(GEN_CHECK_DELAY_SEC)
+
+    return found, checked
+
+
+# ---------------------------------------------------------------------------
 # База данных SQLite
 # ---------------------------------------------------------------------------
 def init_db() -> None:
@@ -256,6 +460,19 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS user_settings (
                 user_id INTEGER PRIMARY KEY,
                 interval_minutes INTEGER NOT NULL DEFAULT 5
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS gen_settings (
+                user_id INTEGER PRIMARY KEY,
+                min_len INTEGER NOT NULL DEFAULT 5,
+                max_len INTEGER NOT NULL DEFAULT 10,
+                allow_digits INTEGER NOT NULL DEFAULT 0,
+                allow_underscore INTEGER NOT NULL DEFAULT 0,
+                pronounceable INTEGER NOT NULL DEFAULT 1,
+                last_topic TEXT NOT NULL DEFAULT ''
             )
             """
         )
@@ -328,6 +545,58 @@ def get_user_interval(user_id: int) -> int:
         return row[0] if row else DEFAULT_INTERVAL_MINUTES
 
 
+def get_gen_filter(user_id: int) -> GenFilter:
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        cur = conn.execute(
+            """
+            SELECT min_len, max_len, allow_digits, allow_underscore, pronounceable, last_topic
+            FROM gen_settings
+            WHERE user_id = ?
+            """,
+            (user_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return GenFilter()
+        return GenFilter(
+            min_len=row[0],
+            max_len=row[1],
+            allow_digits=bool(row[2]),
+            allow_underscore=bool(row[3]),
+            pronounceable=bool(row[4]),
+            last_topic=row[5] or "",
+        )
+
+
+def save_gen_filter(user_id: int, f: GenFilter) -> None:
+    with closing(sqlite3.connect(DB_PATH)) as conn:
+        conn.execute(
+            """
+            INSERT INTO gen_settings (
+                user_id, min_len, max_len, allow_digits, allow_underscore, pronounceable, last_topic
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                min_len = excluded.min_len,
+                max_len = excluded.max_len,
+                allow_digits = excluded.allow_digits,
+                allow_underscore = excluded.allow_underscore,
+                pronounceable = excluded.pronounceable,
+                last_topic = excluded.last_topic
+            """,
+            (
+                user_id,
+                f.min_len,
+                f.max_len,
+                int(f.allow_digits),
+                int(f.allow_underscore),
+                int(f.pronounceable),
+                f.last_topic,
+            ),
+        )
+        conn.commit()
+
+
 # ---------------------------------------------------------------------------
 # Форматирование и клавиатуры
 # ---------------------------------------------------------------------------
@@ -342,6 +611,18 @@ def format_result_message(res: CheckResult) -> str:
     )
 
 
+def format_filter_summary(f: GenFilter) -> str:
+    digits_txt = "разрешены" if f.allow_digits else "нет"
+    under_txt = "разрешено" if f.allow_underscore else "нет"
+    style_txt = "благозвучные" if f.pronounceable else "любые"
+    return (
+        f"Длина: <b>{f.min_len}–{f.max_len}</b> · "
+        f"Цифры: <b>{digits_txt}</b> · "
+        f"Подчёркивание _: <b>{under_txt}</b> · "
+        f"Стиль: <b>{style_txt}</b>"
+    )
+
+
 def watch_keyboard(username: str, is_watched: bool) -> InlineKeyboardMarkup:
     buttons = [
         [InlineKeyboardButton(text="🔄 Проверить сейчас", callback_data=f"recheck:{username}")],
@@ -351,6 +632,56 @@ def watch_keyboard(username: str, is_watched: bool) -> InlineKeyboardMarkup:
     else:
         buttons.append([InlineKeyboardButton(text="👀 Отслеживать", callback_data=f"watch:{username}")])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
+
+
+def filters_keyboard(f: GenFilter) -> InlineKeyboardMarkup:
+    len_presets = [(5, 6), (5, 8), (5, 10), (7, 14), (5, 32)]
+    len_row = [
+        InlineKeyboardButton(
+            text=f"{'✅ ' if (f.min_len, f.max_len) == (lo, hi) else ''}{lo}-{hi}",
+            callback_data=f"gf:len:{lo}:{hi}",
+        )
+        for lo, hi in len_presets
+    ]
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            len_row,
+            [
+                InlineKeyboardButton(
+                    text=f"Цифры: {'ВКЛ ✅' if f.allow_digits else 'ВЫКЛ'}",
+                    callback_data="gf:toggle:digits",
+                ),
+                InlineKeyboardButton(
+                    text=f"Символ _: {'ВКЛ ✅' if f.allow_underscore else 'ВЫКЛ'}",
+                    callback_data="gf:toggle:under",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"Стиль: {'Благозвучные' if f.pronounceable else 'Любые буквы'}",
+                    callback_data="gf:toggle:style",
+                )
+            ],
+            [
+                InlineKeyboardButton(text="🎲 Сгенерировать случайные", callback_data="gen:random"),
+            ],
+        ]
+    )
+
+
+def generated_keyboard(results: list[CheckResult]) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for res in results:
+        rows.append(
+            [InlineKeyboardButton(text=f"👀 Отслеживать @{res.username}", callback_data=f"genwatch:{res.username}")]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(text="🎲 Ещё варианты", callback_data="gen:more"),
+            InlineKeyboardButton(text="⚙️ Фильтры", callback_data="gen:filters"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def is_user_watching(user_id: int, username: str) -> bool:
@@ -368,16 +699,73 @@ router = Router()
 @router.message(Command("start", "help"))
 async def cmd_start(message: Message) -> None:
     text = (
-        "Привет! Я бесплатно проверяю и отслеживаю доступность никнеймов в Telegram.\n\n"
-        "<b>Команды:</b>\n"
+        "Привет! Я бесплатно проверяю, отслеживаю и подбираю свободные никнеймы в Telegram.\n\n"
+        "<b>Проверка и отслеживание:</b>\n"
         "• Просто отправь <code>@username</code> — мгновенная проверка\n"
         "• <code>/check username</code> — проверить ник\n"
         "• <code>/watch username</code> — добавить в отслеживание\n"
         "• <code>/unwatch username</code> — удалить из отслеживания\n"
         "• <code>/list</code> — список отслеживаемых ников\n"
-        "• <code>/interval 5</code> — интервал автопроверки в минутах (от 1)"
+        "• <code>/interval 5</code> — интервал автопроверки в минутах (от 1)\n\n"
+        "<b>Генератор свободных ников:</b>\n"
+        "• <code>/gen</code> — случайные свободные ники\n"
+        "• <code>/gen crypto</code> (или любая тема: <code>космос</code>, <code>fox</code>, <code>music</code>) — ники по теме\n"
+        "• <code>/filters</code> — настроить длину, цифры, <code>_</code> и стиль"
     )
     await message.answer(text, parse_mode="HTML")
+
+
+@router.message(Command("filters"))
+async def cmd_filters(message: Message) -> None:
+    f = get_gen_filter(message.from_user.id)
+    await message.answer(
+        "<b>⚙️ Фильтры генератора ников</b>\n\n"
+        + format_filter_summary(f)
+        + "\n\nДля генерации по теме отправь <code>/gen тема</code> (например, <code>/gen space</code> или <code>/gen арт</code>).",
+        parse_mode="HTML",
+        reply_markup=filters_keyboard(f),
+    )
+
+
+@router.message(Command("gen"))
+async def cmd_gen(message: Message, command: CommandObject, http_session: aiohttp.ClientSession) -> None:
+    topic = (command.args or "").strip()
+    f = get_gen_filter(message.from_user.id)
+    f.last_topic = topic
+    save_gen_filter(message.from_user.id, f)
+
+    label = f"по теме «<b>{topic}</b>»" if topic else "случайных свободных"
+    wait_msg = await message.answer(f"🔍 Подбираю и проверяю варианты ({label})...", parse_mode="HTML")
+
+    results, checked = await find_free_usernames(http_session, f, topic=topic)
+    if not results:
+        await wait_msg.edit_text(
+            f"Не удалось найти свободные варианты ({label}) за {checked} проверок.\n"
+            f"Попробуй смягчить фильтры (например, увеличить длину или разрешить цифры / <code>_</code>).\n\n"
+            + format_filter_summary(f),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="🎲 Попробовать снова", callback_data="gen:more"),
+                        InlineKeyboardButton(text="⚙️ Фильтры", callback_data="gen:filters"),
+                    ]
+                ]
+            ),
+        )
+        return
+
+    lines = [
+        f"✨ <b>Свободные ники</b> ({label}, проверено {checked}):\n",
+        *[f"• <code>@{r.username}</code> ({len(r.username)} симв.)" for r in results],
+        "",
+        format_filter_summary(f),
+    ]
+    await wait_msg.edit_text(
+        "\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=generated_keyboard(results),
+    )
 
 
 @router.message(Command("check"))
@@ -461,6 +849,103 @@ async def cmd_interval(message: Message, command: CommandObject) -> None:
     minutes = max(MIN_INTERVAL_MINUTES, int(command.args.strip()))
     set_user_interval(message.from_user.id, minutes)
     await message.answer(f"⏱ Интервал автопроверки установлен: <b>{minutes} мин.</b>", parse_mode="HTML")
+
+
+@router.callback_query(F.data.startswith("gf:"))
+async def cb_gen_filter(callback: CallbackQuery) -> None:
+    parts = callback.data.split(":")
+    f = get_gen_filter(callback.from_user.id)
+
+    if parts[1] == "len" and len(parts) == 4:
+        f.min_len = int(parts[2])
+        f.max_len = int(parts[3])
+    elif parts[1] == "toggle" and len(parts) == 3:
+        if parts[2] == "digits":
+            f.allow_digits = not f.allow_digits
+        elif parts[2] == "under":
+            f.allow_underscore = not f.allow_underscore
+        elif parts[2] == "style":
+            f.pronounceable = not f.pronounceable
+
+    save_gen_filter(callback.from_user.id, f)
+    await callback.message.edit_text(
+        "<b>⚙️ Фильтры генератора ников</b>\n\n"
+        + format_filter_summary(f)
+        + "\n\nДля генерации по теме отправь <code>/gen тема</code> (например, <code>/gen space</code> или <code>/gen арт</code>).",
+        parse_mode="HTML",
+        reply_markup=filters_keyboard(f),
+    )
+    await callback.answer("Фильтры обновлены")
+
+
+@router.callback_query(F.data == "gen:filters")
+async def cb_open_filters(callback: CallbackQuery) -> None:
+    f = get_gen_filter(callback.from_user.id)
+    await callback.message.answer(
+        "<b>⚙️ Фильтры генератора ников</b>\n\n"
+        + format_filter_summary(f)
+        + "\n\nДля генерации по теме отправь <code>/gen тема</code>.",
+        parse_mode="HTML",
+        reply_markup=filters_keyboard(f),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.in_({"gen:random", "gen:more"}))
+async def cb_gen_run(callback: CallbackQuery, http_session: aiohttp.ClientSession) -> None:
+    f = get_gen_filter(callback.from_user.id)
+    if callback.data == "gen:random":
+        f.last_topic = ""
+        save_gen_filter(callback.from_user.id, f)
+
+    topic = f.last_topic
+    label = f"по теме «<b>{topic}</b>»" if topic else "случайных свободных"
+    await callback.answer("Ищу свободные ники...")
+    wait_msg = await callback.message.answer(f"🔍 Подбираю и проверяю варианты ({label})...", parse_mode="HTML")
+
+    results, checked = await find_free_usernames(http_session, f, topic=topic)
+    if not results:
+        await wait_msg.edit_text(
+            f"Не удалось найти свободные варианты ({label}) за {checked} проверок.\n"
+            f"Попробуй смягчить фильтры.\n\n"
+            + format_filter_summary(f),
+            parse_mode="HTML",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="🎲 Попробовать снова", callback_data="gen:more"),
+                        InlineKeyboardButton(text="⚙️ Фильтры", callback_data="gen:filters"),
+                    ]
+                ]
+            ),
+        )
+        return
+
+    lines = [
+        f"✨ <b>Свободные ники</b> ({label}, проверено {checked}):\n",
+        *[f"• <code>@{r.username}</code> ({len(r.username)} симв.)" for r in results],
+        "",
+        format_filter_summary(f),
+    ]
+    await wait_msg.edit_text(
+        "\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=generated_keyboard(results),
+    )
+
+
+@router.callback_query(F.data.startswith("genwatch:"))
+async def cb_gen_watch(callback: CallbackQuery, http_session: aiohttp.ClientSession) -> None:
+    username = callback.data.split(":", 1)[1]
+    res = await check_username(http_session, username)
+    upsert_watch(callback.from_user.id, res)
+    await callback.message.answer(
+        f"✅ Ник <b>@{res.username}</b> добавлен в отслеживание.\n\n" + format_result_message(res),
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+        reply_markup=watch_keyboard(res.username, True),
+    )
+    await callback.answer(f"@{username} добавлен в отслеживание")
 
 
 @router.callback_query(F.data.startswith("recheck:"))
