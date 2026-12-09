@@ -252,10 +252,38 @@ async def check_username(session: aiohttp.ClientSession, raw_username: str) -> C
 # ---------------------------------------------------------------------------
 # Генератор никнеймов (случайные и тематические + фильтры)
 # ---------------------------------------------------------------------------
-CONSONANTS = "bcdfghjklmnprstvwxz"
-VOWELS = "aeiouy"
 LETTERS = "abcdefghijklmnopqrstuvwxyz"
+CLEAN_LETTERS = "abcdefghiklmnoprstuvz"
 DIGITS = "0123456789"
+
+SYLLABLES = [
+    "ba", "be", "bi", "bo", "bu",
+    "da", "de", "di", "do", "du",
+    "fa", "fe", "fi", "fo",
+    "ga", "ge", "gi", "go",
+    "ka", "ke", "ki", "ko", "ku",
+    "la", "le", "li", "lo", "lu",
+    "ma", "me", "mi", "mo", "mu",
+    "na", "ne", "ni", "no", "nu",
+    "pa", "pe", "pi", "po",
+    "ra", "re", "ri", "ro", "ru",
+    "sa", "se", "si", "so", "su",
+    "ta", "te", "ti", "to", "tu",
+    "va", "ve", "vi", "vo",
+    "za", "ze", "zi", "zo",
+]
+SOFT_ENDINGS = ["n", "r", "s", "l", "k", "m", "t", "v", "x", "on", "en", "ar", "or", "is", "os", "ix", "ex", "al"]
+
+RESERVED_WORDS = (
+    "telegram",
+    "admin",
+    "support",
+    "official",
+    "security",
+    "verify",
+    "wallet",
+    "fragment",
+)
 
 TRANSLIT_MAP = {
     "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
@@ -266,15 +294,15 @@ TRANSLIT_MAP = {
 }
 
 TOPIC_PRESETS: dict[str, list[str]] = {
-    "crypto": ["coin", "bit", "ton", "mint", "dex", "swap", "hodl", "chain", "vault", "node", "satoshi", "block"],
+    "crypto": ["coin", "bit", "ton", "mint", "dex", "swap", "hodl", "chain", "vault", "node", "block"],
     "крипта": ["coin", "bit", "ton", "mint", "dex", "swap", "hodl", "chain", "vault", "node", "kripta"],
     "tech": ["tech", "cyber", "byte", "data", "cloud", "sync", "core", "logic", "grid", "net", "chip", "nano"],
     "тех": ["tech", "cyber", "byte", "data", "cloud", "sync", "core", "logic", "grid", "nano"],
     "code": ["dev", "code", "git", "py", "rust", "api", "stack", "debug", "build", "algo", "script", "hack"],
     "код": ["dev", "code", "git", "py", "rust", "api", "stack", "debug", "build", "algo", "kod"],
-    "ai": ["ai", "neuro", "bot", "gpt", "llm", "mind", "synth", "agent", "prompt", "tensor", "deep"],
-    "нейро": ["ai", "neuro", "bot", "mind", "synth", "agent", "prompt", "deep", "neyro"],
-    "gaming": ["play", "gg", "frag", "loot", "quest", "raid", "boss", "pixel", "arcade", "respawn", "clan"],
+    "ai": ["ai", "neuro", "gpt", "llm", "mind", "synth", "agent", "prompt", "tensor", "deep"],
+    "нейро": ["ai", "neuro", "mind", "synth", "agent", "prompt", "deep", "neyro"],
+    "gaming": ["play", "gg", "frag", "loot", "quest", "raid", "boss", "pixel", "arcade", "clan"],
     "игры": ["play", "gg", "frag", "loot", "quest", "raid", "boss", "pixel", "arcade", "game"],
     "art": ["art", "ink", "sketch", "brush", "muse", "craft", "design", "color", "frame", "pixel", "studio"],
     "арт": ["art", "ink", "sketch", "brush", "muse", "craft", "design", "frame", "studio"],
@@ -289,12 +317,12 @@ TOPIC_PRESETS: dict[str, list[str]] = {
 }
 
 PREFIXES = [
-    "neo", "pro", "zen", "lux", "vex", "my", "the", "x", "go", "get",
-    "try", "hey", "top", "ok", "pure", "real", "true", "hyper", "mini", "meta",
+    "neo", "pro", "zen", "lux", "vex", "my", "go", "get",
+    "try", "hey", "top", "pure", "real", "true", "hyper", "mini", "meta",
 ]
 SUFFIXES = [
     "ly", "ify", "ix", "ex", "on", "io", "hq", "lab", "hub", "box",
-    "zone", "flow", "wave", "core", "base", "spot", "craft", "mind", "x", "z",
+    "zone", "flow", "wave", "core", "base", "spot", "craft", "mind",
 ]
 
 
@@ -309,17 +337,33 @@ def transliterate_topic(raw: str) -> str:
     return cleaned
 
 
+def is_usable_generated_username(cand: str) -> bool:
+    if validate_username(cand) is not None:
+        return False
+    # Ники на ...bot доступны только ботам через @BotFather, а не аккаунтам/каналам
+    if cand.endswith("bot"):
+        return False
+    if any(word in cand for word in RESERVED_WORDS):
+        return False
+    return True
+
+
 def _random_pronounceable(target_len: int) -> str:
-    chars = []
-    use_consonant = random.choice([True, False])
-    for _ in range(target_len):
-        chars.append(random.choice(CONSONANTS if use_consonant else VOWELS))
-        use_consonant = not use_consonant
-    return "".join(chars)
+    parts: list[str] = []
+    while len("".join(parts)) < target_len:
+        parts.append(random.choice(SYLLABLES))
+    word = "".join(parts)
+    if len(word) > target_len:
+        word = word[:target_len]
+    if len(word) == target_len and target_len >= 5 and random.random() < 0.45:
+        ending = random.choice(SOFT_ENDINGS)
+        if len(ending) < target_len - 2:
+            word = word[: target_len - len(ending)] + ending
+    return word
 
 
 def _random_plain(target_len: int) -> str:
-    return random.choice(LETTERS) + "".join(random.choice(LETTERS) for _ in range(target_len - 1))
+    return random.choice(CLEAN_LETTERS) + "".join(random.choice(CLEAN_LETTERS) for _ in range(target_len - 1))
 
 
 def _apply_optional_decorations(base: str, f: GenFilter) -> str:
@@ -398,7 +442,7 @@ def generate_candidate(f: GenFilter, topic: str = "") -> Optional[str]:
         if digit_tail:
             cand += "".join(random.choice(DIGITS) for _ in range(digit_tail))
 
-    if validate_username(cand) is not None:
+    if not is_usable_generated_username(cand):
         return None
     if not (f.min_len <= len(cand) <= f.max_len):
         return None
